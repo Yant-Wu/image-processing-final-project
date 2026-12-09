@@ -1,3 +1,41 @@
+# 原始 / 下載的資料（可重新下載或重新萃取，不放進 git）
 rawdata/*
+rawdata_upfall/
+models/
+_work/
+*.zip
+
+# 產出（骨架 CSV 全部做完約 300+ MB，用雲端硬碟壓縮檔分享）
+skeletons/
+previews/
 outputs/*
+cache/
+*.tmp
+*.pkl
+*.mp4
+*.log
+
+# 訓練產物（模型權重、實驗紀錄）
+checkpoints/
+runs/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.task
+
+# 金鑰（LINE Bot 的 channel secret / access token 放 .env，絕對不要 commit）
+.env
+.env.*
+!.env.example
+
+# 環境、編輯器
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.vscode/
+.idea/
 .DS_Store
+.github/modernize/

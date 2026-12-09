@@ -1,8 +1,8 @@
 """Day 1：檢查 3D Skeletons UP-Fall 資料集的格式。
 
 用法：
-    python3 day1_inspect.py data/upfall_skeleton
-    python3 day1_inspect.py data/upfall_skeleton --plot C1S1A1T1
+    uv run day1_inspect.py rawdata
+    uv run day1_inspect.py rawdata --plot C1S1A1T1
 
 輸出：
     1. 終端機印出資料格式摘要（欄位、關節數、幀數、各活動檔案數、impact 標註）
