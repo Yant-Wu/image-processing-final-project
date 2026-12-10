@@ -23,7 +23,12 @@ Trial（骨架 + 標籤）
    │  步驟 6  make_windows.py        切滑動窗口、標註前兆
    ▼
 cache/windows_{win}s.npz
-   │  （之後）模型 → LINE Bot
+   │  步驟 7  baseline_ml.py / baseline_dl.py   RF、XGBoost、1D-CNN、ViT，用 LOSO 評估
+   ▼
+評估結果
+   │  步驟 8  export_model.py        用全部受試者重新訓練，打包成 models/fall_{模型}_{win}s/
+   ▼
+detector.py（FallDetector）→ 即時系統 → LINE Bot
    ▼
 跌倒前兆警報
 ```
@@ -31,8 +36,8 @@ cache/windows_{win}s.npz
 **所有步驟共通的三個原則**
 
 - **只用過去的幀**：第 i 幀的結果只用到第 0..i 幀，所以算出來的預警時間不會因為偷看未來而被高估。
-- **時間一律用時間戳**：UP-Fall 每位受試者的幀率不同（15.6–20.9 fps），幀間隔也不固定，所以參數都以「秒」為單位，換成 30 fps 的鏡頭效果也一樣。
-- **離線和即時共用同一份程式**：步驟 4、5 都有一次處理一幀的版本，結果和離線版完全相同，見[即時系統怎麼串](#即時系統怎麼串)。
+- **時間一律用時間戳**：UP-Fall 每位受試者的幀率不同（15.3–21.2 fps），幀間隔也不固定，所以參數都以「秒」為單位，換成 30 fps 的鏡頭效果也一樣。
+- **離線和即時共用同一份程式**：步驟 4–6 都有一次處理一幀的版本，`detector.py` 把它們和模型串在一起，結果和離線版完全相同，見[即時系統怎麼串](#即時系統怎麼串)。
 
 ## 步驟 0：安裝環境
 
@@ -43,6 +48,9 @@ uv sync
 ```
 
 會依照 `pyproject.toml` 和 `uv.lock` 建好 `.venv/`（Python 3.12），每個人的環境都一樣。之後所有程式都用 `uv run xxx.py` 執行。
+
+- 套件裡有 PyTorch，第一次 `uv sync` 會下載好幾百 MB。
+- Mac 上 XGBoost 需要 OpenMP，要先執行 `brew install libomp`；沒裝的話，載入 XGBoost 時會出現 `libomp.dylib` 找不到的錯誤。
 
 ## 步驟 1：下載標籤檔
 
@@ -64,7 +72,9 @@ uv run extract_skeletons.py --priority 1
 uv run extract_skeletons.py --priority 2 3
 ```
 
-每個試次會「下載影像壓縮檔 → 解壓縮 → MediaPipe 抓骨架 → 刪掉影像」，所以硬碟上同時只會有一個試次的影像。MediaPipe 模型第一次執行時會自動下載到 `models/`。
+每個試次會「下載影像壓縮檔 → 解壓縮 → MediaPipe 抓骨架 → 刪掉影像」，所以硬碟上同時只會有一個試次的影像。
+
+MediaPipe 模型第一次執行時會自動下載到 `models/pose_landmarker_full.task`。但自動下載的是 Google 的**最新版**，之後可能和訓練時用的版本不同；**即時系統請用組內共用的檔案**，SHA-256 開頭是 `4eaa5eb7`。只要 `models/` 裡已經有這個檔案，程式就不會再下載。
 
 | 優先順序 | 內容 | 數量 |
 |---|---|---|
@@ -194,21 +204,101 @@ d["trials"]   # 每個試次一列：時長、開始跌倒和撞地的時間；�
 
 執行時會印出每位受試者的前兆窗口數和正常窗口數，並確認沒有窗口跨過撞地時間。之後評估模型一律用 `meta.subject` 做 LOSO（每次留一位受試者測試），補值和標準化都只能用訓練資料計算。
 
-## 即時系統怎麼串
+一次處理一幀的版本是 `StreamingWindow`。執行 `uv run make_windows.py --check-streaming` 可以驗證：它和快取裡的窗口在 391 個試次上完全相同。
 
-即時系統一次只會拿到一幀，每一幀依序呼叫：
+## 步驟 7：Baseline 模型（LOSO 評估）
 
-```python
-from preprocess import StreamingPreprocessor
-from features import StreamingFeatures
-
-sp, sf = StreamingPreprocessor(), StreamingFeatures()
-# 每拿到一幀：landmarks 是 MediaPipe 的 (33, 4) 陣列（x, y, z, visibility），t 是秒
-f = sf.step(sp.step(landmarks, t), t)   # (12,)，和離線版算出來的完全相同
+```bash
+uv run baseline_ml.py --win 1.0
 ```
 
-- 沒偵測到人時，`landmarks` 傳全部是 NaN 的 (33, 4) 陣列，不要跳過這一幀。
-- 模型的輸入是窗口（步驟 6），**一次處理一幀的窗口版本還沒寫**，接上模型之前要補。
+```bash
+uv run baseline_dl.py --win 1.0
+```
+
+- `baseline_ml.py`：Random Forest、XGBoost，用 `X_stat`。
+- `baseline_dl.py`：1D-CNN、時間序列 ViT，用 `X_seq`；加 `--models lstm` 也可以跑 LSTM。網路結構在 `nets.py`。
+
+兩支都用一樣的評估方式，數字可以直接比較：
+
+- **LOSO 共 17 輪**：每次留一位受試者測試。不用隨機切分，因為同一個人的相鄰窗口幾乎一樣，隨機切會嚴重高估。
+- **補值和標準化只用訓練資料計算**。類別不平衡（前兆 : 正常 ≈ 1 : 20）用類別權重處理。
+- **警報門檻事先固定**為 0.5、連續 3 個窗口，沒有用測試資料挑。
+
+| 指標（`evaluate.py`） | 意思 |
+|---|---|
+| macro-F1 | 「前兆 / 正常」兩類 F1 的平均，每位受試者算一次再平均。**不是**提案裡的「活動辨識 macro-F1」 |
+| 跌倒 sensitivity | 從開始跌倒到撞地之間有發出警報的跌倒試次比例，分母是全部 255 個 |
+| lead time | 撞地時間 − 第一次警報的時間 |
+| 每小時誤報 | 日常活動中警報「從關到開」的次數 ÷ 有窗口的時間（沒偵測到人的時段不算） |
+
+結果（win 1.0）：
+
+| 模型 | macro-F1 | 跌倒 sensitivity | lead time 中位數 | lead ≥ 200 ms | 誤報 / 小時 |
+|---|---|---|---|---|---|
+| RF | 0.934 ± 0.026 | 98.8% | 712 ms | 97.6% | 13.7 |
+| XGBoost | 0.935 ± 0.028 | 99.2% | 728 ms | 98.0% | 16.9 |
+| 1D-CNN | 0.910 ± 0.053 | 98.8% | 795 ms | 97.6% | 38.6 |
+| ViT | 0.904 ± 0.059 | 99.2% | 781 ms | 97.6% | 41.1 |
+
+- **窗口長度影響不大**：RF / XGBoost 在 0.5 / 1.0 / 1.5 秒之間的差異都在 ±0.01 以內。
+- **時序模型沒有比較好**：CNN / ViT 比較早觸發，lead time 較長、recall 較高，但誤報也比較多。PR-AUC 不受門檻影響：XGBoost 0.953、RF 0.945、CNN 0.939、ViT 0.933。
+- **誤報大多來自「撿東西」**，四個模型都一樣，是階段 3 的重點。
+
+| 產出 | 內容 |
+|---|---|
+| `outputs/baseline_ml/`、`outputs/baseline_dl/` | `results.csv` 結果表、`trials_*.csv` 每個試次的偵測結果、`importance_*.csv` 特徵重要度 |
+| `cache/oof/{模型}_{win}s.npz` | 每個窗口在 LOSO 中的預測機率，給之後調門檻用 |
+
+## 步驟 8：匯出模型並驗證即時版
+
+```bash
+uv run export_model.py --model xgb rf cnn vit
+```
+
+```bash
+uv run detector.py --bundle models/fall_xgb_1.0s
+```
+
+- **`export_model.py`**：用全部 17 位受試者重新訓練，打包成 `models/fall_{模型}_{win}s/`，預期表現就是步驟 7 的 LOSO 數字。
+  - 每個資料夾有模型檔和 `config.json`。
+  - `config.json` 記錄窗口長度、特徵順序、標準化參數、警報門檻、訓練時的 git commit、LOSO 結果和檔案的 SHA-256。
+- **`detector.py`**：每個試次從原始骨架逐幀跑，和「離線窗口 → 同一個模型」的結果比對，並量每幀耗時。
+- **目前的門檻 0.9、連續 3 個窗口是暫定值**：看過 LOSO 測試結果挑的，只供整合測試，不能寫進報告。
+
+| 模型資料夾 | 大小 | 每幀耗時（不含 MediaPipe） | 逐幀 vs 離線 |
+|---|---|---|---|
+| `fall_xgb_1.0s`（預設） | 0.9 MB | 0.25 ms | 391 個試次完全相同 |
+| `fall_rf_1.0s` | 5.6 MB | 4.8 ms | 46 個試次完全相同（受試者 1、2） |
+| `fall_cnn_1.0s` | 0.1 MB | 0.26 ms | 69 個試次警報相同，機率差 < 1e-6（受試者 1–3） |
+| `fall_vit_1.0s` | 0.1 MB | 0.32 ms | 69 個試次警報相同，機率差 < 1e-6（受試者 1–3） |
+
+神經網路一次算一批和一次算一個時，浮點數的最後幾位可能不同，所以只比到 1e-5。
+
+## 即時系統怎麼串
+
+即時系統只需要 `detector.py`：
+
+```python
+from detector import FallDetector
+
+det = FallDetector("models/fall_xgb_1.0s", frame_size=(640, 480))   # 鏡頭的 (寬, 高)
+prob, alarm = det.step(landmarks, t)                                 # 每拿到一幀呼叫一次
+```
+
+| 參數 / 回傳值 | 說明 |
+|---|---|
+| `landmarks` | MediaPipe `pose_landmarks[0]` 轉成的 (33, 4) 陣列 `[x, y, z, visibility]`。沒偵測到人時傳全部是 NaN 的陣列，**不要跳過這一幀** |
+| `t` | 秒。鏡頭用 `time.monotonic()`；自己錄的影片用 `cap.get(cv2.CAP_PROP_POS_MSEC) / 1000`；**UP-Fall 測試影片要用 `timestamps.csv` 的真實時間**，影片時間和真實時間最多差 2.45 秒 |
+| `frame_size` | 鏡頭的寬和高，用來換算 x 的比例。16:9 的鏡頭如果沿用 640×480，傾角會少算一半 |
+| `prob` | 前兆機率（0–1）。剛開始資料不到 0.5 秒、或窗口內能用的幀少於 80% 時是 NaN |
+| `alarm` | 連續 `n_consec` 個窗口的機率 ≥ `thr` 時為 True。`prob` 是 NaN 時一律 False，連續計數也歸零 |
+
+- **MediaPipe 設定要和訓練時一樣**：`pose_landmarker_full`（組內共用的檔案）、VIDEO 模式、`num_poses=1`。
+- **換模型只要換資料夾**，例如 `models/fall_cnn_1.0s`。門檻可以在建構時覆蓋：`FallDetector(..., thr=0.8, n_consec=5)`。
+- **模型資料夾不在 git 裡**，從雲端硬碟取得後放在 `models/` 底下。
+- 換影片，或鏡頭中斷很久之後，呼叫 `det.reset()`。
+- `FallDetector` 內部依序是 `StreamingPreprocessor` → `StreamingFeatures` → `StreamingWindow` → 模型；需要中間結果時，看 `det.last`。
 
 ## 檔案說明
 
@@ -218,7 +308,13 @@ f = sf.step(sp.step(landmarks, t), t)   # (12,)，和離線版算出來的完全
 | `data_loader.py` | 步驟 3：讀骨架、對齊標籤、找出跌倒時間點 |
 | `preprocess.py` | 步驟 4：清洗與正規化 |
 | `features.py` | 步驟 5：逐幀特徵 |
-| `make_windows.py` | 步驟 6：切窗口、標註前兆 |
+| `make_windows.py` | 步驟 6：切窗口、標註前兆；`StreamingWindow` 是一次處理一幀的版本 |
+| `evaluate.py` | 步驟 7：共用的評估指標（窗口層次、試次層次） |
+| `baseline_ml.py` | 步驟 7：RF、XGBoost 的 LOSO 評估 |
+| `baseline_dl.py` | 步驟 7：1D-CNN、LSTM、ViT 的 LOSO 評估 |
+| `nets.py` | 步驟 7、8：神經網路結構，訓練和推論共用 |
+| `export_model.py` | 步驟 8：用全部受試者訓練並打包模型 |
+| `detector.py` | 步驟 8：即時偵測介面 `FallDetector` |
 | `day1_inspect.py` | 早期檢查 Zenodo 版 3D Skeletons 資料格式用，目前的流程沒有用到 |
 | `upfall_download_list.csv` | 要下載的 391 個試次和優先順序 |
 | `upfall_links_all.csv` | UP-Fall 全部檔案的下載連結 |
@@ -230,9 +326,10 @@ f = sf.step(sp.step(landmarks, t), t)   # (12,)，和離線版算出來的完全
 | `rawdata_upfall/` | `CompleteDataSet.csv` | 步驟 1 |
 | `skeletons/` | 骨架 CSV（另外用雲端硬碟分享） | 步驟 2 |
 | `previews/` | 預覽影片 | 步驟 2 |
-| `models/` | MediaPipe 模型 | 步驟 2 自動下載 |
-| `cache/` | `trials.pkl`、`windows_*.npz` | 步驟 3、6 |
-| `outputs/` | 檢查用的圖、萃取紀錄 | 各步驟 |
+| `models/` | MediaPipe 模型、匯出的模型資料夾 | 共用檔案；步驟 8 |
+| `videos/` | 測試影片、`labels.csv`、`timestamps.csv` | 雲端硬碟 |
+| `cache/` | `trials.pkl`、`windows_*.npz`、`oof/` | 步驟 3、6、7 |
+| `outputs/` | 檢查用的圖、萃取紀錄、baseline 結果表 | 各步驟 |
 
 ## UP-Fall 活動編號
 
@@ -249,14 +346,16 @@ f = sf.step(sp.step(landmarks, t), t)   # (12,)，和離線版算出來的完全
 
 ## 進度
 
-- [ ] 萃取骨架（UP-Fall 鏡頭 1，17 位受試者，共 391 個試次）：進行中
+- [x] 萃取骨架（UP-Fall 鏡頭 1，17 位受試者，共 391 個試次）
 - [x] 載入資料、對齊標籤
 - [x] 前處理：清洗、正規化
 - [x] 特徵萃取 `features.py`
 - [x] 切窗口並標註前兆 `make_windows.py`
-- [ ] 即時版的窗口（給即時系統用）
-- [ ] Baseline 模型：RF / XGBoost、1D-CNN / LSTM，用 LOSO 評估
-- [ ] 前兆模型與預警時間（lead time）評估
+- [x] 即時偵測介面：一次處理一幀的窗口、`detector.py`、模型匯出
+- [x] Baseline：RF / XGBoost
+- [x] Baseline：1D-CNN / ViT
+- [ ] 前兆模型：降低誤報（撿東西）、在訓練資料內調門檻
+- [ ] 雙輸出：長窗口活動辨識
 - [ ] 即時系統與 LINE Bot 整合
 
 ## 資料與參考
