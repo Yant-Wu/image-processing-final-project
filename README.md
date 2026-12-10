@@ -26,6 +26,9 @@ cache/windows_{win}s.npz
    │  步驟 7  baseline_ml.py / baseline_dl.py   RF、XGBoost、1D-CNN、ViT，用 LOSO 評估
    ▼
 評估結果
+   │  步驟 7b tune_threshold.py      巢狀 LOSO 挑警報門檻和連續窗口數
+   ▼
+交付用的門檻 outputs/tune_threshold/deploy_*.json
    │  步驟 8  export_model.py        用全部受試者重新訓練，打包成 models/fall_{模型}_{win}s/
    ▼
 detector.py（FallDetector）→ 即時系統 → LINE Bot
@@ -223,7 +226,7 @@ uv run baseline_dl.py --win 1.0
 
 - **LOSO 共 17 輪**：每次留一位受試者測試。不用隨機切分，因為同一個人的相鄰窗口幾乎一樣，隨機切會嚴重高估。
 - **補值和標準化只用訓練資料計算**。類別不平衡（前兆 : 正常 ≈ 1 : 20）用類別權重處理。
-- **警報門檻事先固定**為 0.5、連續 3 個窗口，沒有用測試資料挑。
+- **警報門檻事先固定**為 0.5、連續 3 個窗口，沒有用測試資料挑。這只是用來比較模型的共同基準，正式的門檻在[步驟 7b](#步驟-7b在訓練資料內挑警報門檻巢狀-loso) 挑。
 
 | 指標（`evaluate.py`） | 意思 |
 |---|---|
@@ -243,12 +246,53 @@ uv run baseline_dl.py --win 1.0
 
 - **窗口長度影響不大**：RF / XGBoost 在 0.5 / 1.0 / 1.5 秒之間的差異都在 ±0.01 以內。
 - **時序模型沒有比較好**：CNN / ViT 比較早觸發，lead time 較長、recall 較高，但誤報也比較多。PR-AUC 不受門檻影響：XGBoost 0.953、RF 0.945、CNN 0.939、ViT 0.933。
-- **誤報大多來自「撿東西」**，四個模型都一樣，是階段 3 的重點。
+- **誤報大多來自「撿東西」**，四個模型都一樣。門檻 0.5 太低，改用步驟 7b 挑的門檻後，XGBoost 降到每小時 1.6 次。
 
 | 產出 | 內容 |
 |---|---|
 | `outputs/baseline_ml/`、`outputs/baseline_dl/` | `results.csv` 結果表、`trials_*.csv` 每個試次的偵測結果、`importance_*.csv` 特徵重要度 |
-| `cache/oof/{模型}_{win}s.npz` | 每個窗口在 LOSO 中的預測機率，給之後調門檻用 |
+| `cache/oof/{模型}_{win}s.npz` | 每個窗口在 LOSO 中的預測機率 |
+
+## 步驟 7b：在訓練資料內挑警報門檻（巢狀 LOSO）
+
+```bash
+uv run tune_threshold.py --check
+```
+
+```bash
+uv run tune_threshold.py --model xgb rf
+```
+
+警報門檻 `thr` 和連續窗口數 `n_consec` 是超參數。如果看測試受試者的結果來挑，誤報率會被低估，所以用巢狀 LOSO：
+
+- **外層 17 輪**：每輪留一位受試者測試，用其他 16 人訓練模型。
+- **內層**：只在那 16 人裡再做一次 LOSO，在他們的預測機率上挑 `thr`、`n_consec`，再套到測試受試者身上。17 輪合起來的成績連挑門檻這一步都沒看過測試資料，可以寫進報告。
+- **挑選規則事先固定**：在「跌倒 sensitivity ≥ 0.95」且「95% 以上的跌倒 lead ≥ 200 ms」的組合中，選日常活動誤報最少的。門檻從 0.5 掃到 0.999，連續窗口數從 1 到 12。
+- **交付用的設定**：同一套規則，套在 17 人的 LOSO 機率上挑一次，存成 `deploy_*.json`，`export_model.py` 會讀這個檔案。這組設定在 17 人上的成績是挑出來的，會偏樂觀，**報告請用巢狀 LOSO 的成績**。
+- **`--check`**：確認向量化的警報計算（`evaluate.AlarmScanner`）和 `alarm_metrics` 的結果完全一致。
+- **耗時**：每個模型要訓練 17 × 17 次。兩個模型同時跑時，XGBoost 約 18 分鐘、RF 約 25 分鐘。改了挑選規則時，加 `--select-only` 就不用重新訓練。
+
+結果（win 1.0）：
+
+| 模型 | 跌倒 sensitivity | lead time 中位數 | lead ≥ 200 ms | 誤報 / 小時（95% 信賴區間） | 交付用的設定 |
+|---|---|---|---|---|---|
+| XGBoost | 98.8% | 534 ms | 96.1% | **1.6**（0.2–5.8），共 2 次 | 門檻 0.998、連續 1 個窗口 |
+| RF | 98.8% | 606 ms | 96.5% | 8.9（4.4–15.8），共 11 次 | 門檻 0.7、連續 3 個窗口 |
+
+- **XGBoost 的誤報從每小時 16.9 次降到 1.6 次**。代價是 lead time 中位數從 728 ms 降到 534 ms，仍然遠高於 200 ms 的目標。17 輪挑到的門檻都在 0.997–0.999，連續窗口數 1–2，各輪很一致。
+- **剩下的誤報都是撿東西**：彎腰剛開始時軀幹快速前傾，看起來很像跌倒剛開始。
+- **還不能確定有沒有達到「每小時 ≤ 1 次」**：日常活動只有 1.24 小時，2 次誤報的 95% 信賴區間是每小時 0.2–5.8 次。
+- **RF 的誤報降不下來**：它的機率是 300 棵樹投票的比例，刻度比較粗，門檻一調高 sensitivity 就低於 0.95。
+- **比官方「開始跌倒」還早的警報**（XGBoost 有 12 次）不算誤報，但可能代表官方標註偏晚，還沒確認。
+- **CNN、ViT 還沒做巢狀 LOSO**：每輪要訓練 17 × 17 次神經網路，匯出時先沿用暫定門檻。
+
+| 產出 | 內容 |
+|---|---|
+| `outputs/tune_threshold/results.csv` | 巢狀 LOSO 的成績，每個模型一列 |
+| `outputs/tune_threshold/choices_*.csv` | 每一輪挑到的門檻、連續窗口數，以及它在內層的成績 |
+| `outputs/tune_threshold/trials_*.csv` | 每個試次的偵測結果，格式同步驟 7 |
+| `outputs/tune_threshold/deploy_*.json` | 交付用的門檻和巢狀 LOSO 的成績，`export_model.py` 讀這個 |
+| `cache/nested/{模型}_{win}s.npz` | 外層和內層的預測機率 |
 
 ## 步驟 8：匯出模型並驗證即時版
 
@@ -260,15 +304,19 @@ uv run export_model.py --model xgb rf cnn vit
 uv run detector.py --bundle models/fall_xgb_1.0s
 ```
 
-- **`export_model.py`**：用全部 17 位受試者重新訓練，打包成 `models/fall_{模型}_{win}s/`，預期表現就是步驟 7 的 LOSO 數字。
+- **`export_model.py`**：用全部 17 位受試者重新訓練，打包成 `models/fall_{模型}_{win}s/`，預期表現就是步驟 7b 的巢狀 LOSO 成績。
   - 每個資料夾有模型檔和 `config.json`。
-  - `config.json` 記錄窗口長度、特徵順序、標準化參數、警報門檻、訓練時的 git commit、LOSO 結果和檔案的 SHA-256。
+  - `config.json` 記錄窗口長度、特徵順序、標準化參數、警報門檻和它的來源（`thr_source`）、訓練時的 git commit、LOSO 結果、巢狀 LOSO 結果（`nested_loso`）和檔案的 SHA-256。
 - **`detector.py`**：每個試次從原始骨架逐幀跑，和「離線窗口 → 同一個模型」的結果比對，並量每幀耗時。
-- **目前的門檻 0.9、連續 3 個窗口是暫定值**：看過 LOSO 測試結果挑的，只供整合測試，不能寫進報告。
+- **警報門檻的來源**，依優先順序：
+  1. 命令列的 `--thr`、`--n-consec`：手動指定，只供測試，不能寫進報告。
+  2. 步驟 7b 的 `deploy_*.json`：正式的門檻。XGBoost 是 0.998、連續 1 個窗口；RF 是 0.7、連續 3 個窗口。
+  3. 都沒有時，用暫定的 0.9、連續 3 個窗口：看過測試結果挑的，不能寫進報告。CNN、ViT 目前是這種。
+- **`deploy_*.json` 不在 git 裡**：clone 下來之後要先跑步驟 7、7b，匯出的模型才會用正式門檻。
 
 | 模型資料夾 | 大小 | 每幀耗時（不含 MediaPipe） | 逐幀 vs 離線 |
 |---|---|---|---|
-| `fall_xgb_1.0s`（預設） | 0.9 MB | 0.25 ms | 391 個試次完全相同 |
+| `fall_xgb_1.0s`（預設） | 0.9 MB | 0.25 ms | 391 個試次完全相同（門檻 0.9 / 3 和 0.998 / 1 都驗證過） |
 | `fall_rf_1.0s` | 5.6 MB | 4.8 ms | 46 個試次完全相同（受試者 1、2） |
 | `fall_cnn_1.0s` | 0.1 MB | 0.26 ms | 69 個試次警報相同，機率差 < 1e-6（受試者 1–3） |
 | `fall_vit_1.0s` | 0.1 MB | 0.32 ms | 69 個試次警報相同，機率差 < 1e-6（受試者 1–3） |
@@ -292,10 +340,11 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 | `t` | 秒。鏡頭用 `time.monotonic()`；自己錄的影片用 `cap.get(cv2.CAP_PROP_POS_MSEC) / 1000`；**UP-Fall 測試影片要用 `timestamps.csv` 的真實時間**，影片時間和真實時間最多差 2.45 秒 |
 | `frame_size` | 鏡頭的寬和高，用來換算 x 的比例。16:9 的鏡頭如果沿用 640×480，傾角會少算一半 |
 | `prob` | 前兆機率（0–1）。剛開始資料不到 0.5 秒、或窗口內能用的幀少於 80% 時是 NaN |
-| `alarm` | 連續 `n_consec` 個窗口的機率 ≥ `thr` 時為 True。`prob` 是 NaN 時一律 False，連續計數也歸零 |
+| `alarm` | 連續 `n_consec` 個窗口的機率 ≥ `thr` 時為 True。`prob` 是 NaN 時一律 False，連續計數也歸零。`thr`、`n_consec` 讀模型資料夾的 `config.json`，XGBoost 是 0.998、連續 1 個窗口（見步驟 7b） |
 
 - **MediaPipe 設定要和訓練時一樣**：`pose_landmarker_full`（組內共用的檔案）、VIDEO 模式、`num_poses=1`。
-- **換模型只要換資料夾**，例如 `models/fall_cnn_1.0s`。門檻可以在建構時覆蓋：`FallDetector(..., thr=0.8, n_consec=5)`。
+- **換模型只要換資料夾**，例如 `models/fall_cnn_1.0s`。
+- **門檻可以在建構時覆蓋**：`FallDetector(..., thr=0.8, n_consec=5)`。但改了之後就不是步驟 7b 評估過的設定，誤報率和 lead time 都會變。
 - **模型資料夾不在 git 裡**，從雲端硬碟取得後放在 `models/` 底下。
 - 換影片，或鏡頭中斷很久之後，呼叫 `det.reset()`。
 - `FallDetector` 內部依序是 `StreamingPreprocessor` → `StreamingFeatures` → `StreamingWindow` → 模型；需要中間結果時，看 `det.last`。
@@ -309,11 +358,12 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 | `preprocess.py` | 步驟 4：清洗與正規化 |
 | `features.py` | 步驟 5：逐幀特徵 |
 | `make_windows.py` | 步驟 6：切窗口、標註前兆；`StreamingWindow` 是一次處理一幀的版本 |
-| `evaluate.py` | 步驟 7：共用的評估指標（窗口層次、試次層次） |
+| `evaluate.py` | 步驟 7：共用的評估指標（窗口層次、試次層次）；`AlarmScanner` 是給步驟 7b 掃門檻用的向量化版本 |
 | `baseline_ml.py` | 步驟 7：RF、XGBoost 的 LOSO 評估 |
 | `baseline_dl.py` | 步驟 7：1D-CNN、LSTM、ViT 的 LOSO 評估 |
 | `nets.py` | 步驟 7、8：神經網路結構，訓練和推論共用 |
-| `export_model.py` | 步驟 8：用全部受試者訓練並打包模型 |
+| `tune_threshold.py` | 步驟 7b：巢狀 LOSO 挑警報門檻和連續窗口數 |
+| `export_model.py` | 步驟 8：用全部受試者訓練並打包模型，門檻讀步驟 7b 的結果 |
 | `detector.py` | 步驟 8：即時偵測介面 `FallDetector` |
 | `day1_inspect.py` | 早期檢查 Zenodo 版 3D Skeletons 資料格式用，目前的流程沒有用到 |
 | `upfall_download_list.csv` | 要下載的 391 個試次和優先順序 |
@@ -328,8 +378,8 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 | `previews/` | 預覽影片 | 步驟 2 |
 | `models/` | MediaPipe 模型、匯出的模型資料夾 | 共用檔案；步驟 8 |
 | `videos/` | 測試影片、`labels.csv`、`timestamps.csv` | 雲端硬碟 |
-| `cache/` | `trials.pkl`、`windows_*.npz`、`oof/` | 步驟 3、6、7 |
-| `outputs/` | 檢查用的圖、萃取紀錄、baseline 結果表 | 各步驟 |
+| `cache/` | `trials.pkl`、`windows_*.npz`、`oof/`、`nested/` | 步驟 3、6、7、7b |
+| `outputs/` | 檢查用的圖、萃取紀錄、baseline 結果表、`tune_threshold/`（含交付用的門檻 `deploy_*.json`） | 各步驟 |
 
 ## UP-Fall 活動編號
 
@@ -354,7 +404,8 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 - [x] 即時偵測介面：一次處理一幀的窗口、`detector.py`、模型匯出
 - [x] Baseline：RF / XGBoost
 - [x] Baseline：1D-CNN / ViT
-- [ ] 前兆模型：降低誤報（撿東西）、在訓練資料內調門檻
+- [x] 在訓練資料內挑門檻（巢狀 LOSO）：XGBoost 誤報從每小時 16.9 次降到 1.6 次（目標 ≤ 1，資料量不足以確認）
+- [ ] 確認官方「開始跌倒」的標註是否偏晚
 - [ ] 雙輸出：長窗口活動辨識
 - [ ] 即時系統與 LINE Bot 整合
 

@@ -13,8 +13,8 @@
 
 用法：
     uv run tune_threshold.py --check                        # 先確認向量化的警報邏輯和 evaluate.alarm_metrics 完全一致
-    uv run tune_threshold.py --model xgb                    # 17 × 17 次訓練，XGBoost 約 10 分鐘
-    uv run tune_threshold.py --model xgb rf                 # RF 一次訓練較久，約 1 小時
+    uv run tune_threshold.py --model xgb                    # 17 × 17 次訓練；和 RF 同時跑時 XGBoost 約 18 分鐘
+    uv run tune_threshold.py --model xgb rf                 # RF 約 25 分鐘（同上）
     uv run tune_threshold.py --model xgb --select-only      # 已有 cache/nested/ 的機率時，只重新挑門檻
     uv run tune_threshold.py --model cnn --subjects 1 2 3   # 開發用：只用部分受試者（結果存成 *_dev，不會被交付使用）
 
