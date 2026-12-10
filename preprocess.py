@@ -4,6 +4,8 @@
 算出來的 lead time 也不會因為偷看未來幀而被高估。
 即時系統請改用 StreamingPreprocessor（逐幀餵入），結果與 preprocess() 完全相同。
 所有時間相關的參數都以「秒」為單位，所以 UP-Fall（約 18–21 fps）和即時鏡頭（例如 30 fps）的處理效果一致。
+畫面寬高比也是參數（Config.aspect）：MediaPipe 的 x 以寬、y 以高正規化，換成 16:9 的鏡頭時要傳入正確的比例，
+x、y 才會是同一個單位，傾角等特徵才不會偏。
 
 用法：
     uv run preprocess.py                 # 對幾個代表性試次畫清洗前後比對圖到 outputs/
@@ -18,6 +20,9 @@
     out["torso_ratio"]  (T,)     當下軀幹長度 / scale；往鏡頭方向倒時軀幹會「變短」，這是那類跌倒的主要訊號
     out["tilt"]         (T,)     軀幹與垂直方向的夾角（度），0 = 直立，90 = 水平
     out["valid"]        (T,)     該幀是否可用（髖、肩都有值）
+
+    即時系統（鏡頭不是 640×480 時要給寬高比）：
+    sp = StreamingPreprocessor(Config(aspect=1280 / 720))
 """
 from __future__ import annotations
 
@@ -28,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-ASPECT = 640 / 480          # UP-Fall 影像寬 / 高；MediaPipe 的 x 以寬、y 以高正規化，要先換成同一單位
+ASPECT = 640 / 480          # UP-Fall 影像寬 / 高（訓練資料的預設值）；MediaPipe 的 x 以寬、y 以高正規化，要先換成同一單位
 L_SH, R_SH, L_HIP, R_HIP = 11, 12, 23, 24
 CORE = np.zeros(33, bool)
 CORE[[L_SH, R_SH, L_HIP, R_HIP]] = True
@@ -36,6 +41,7 @@ CORE[[L_SH, R_SH, L_HIP, R_HIP]] = True
 
 @dataclass
 class Config:
+    aspect: float = ASPECT         # 畫面寬 / 高；即時鏡頭請傳實際值，例如 1280 / 720
     vis_thr: float = 0.5           # 四肢、頭部：visibility 低於此值視為缺值
     core_vis_thr: float = 0.0      # 肩、髖：被遮住時 visibility 常 < 0.1 但位置仍合理，正規化又少不了它們，所以不因信心度丟掉
     jump_speed: float = 20.0       # 關節移動速度上限（軀幹長度 / 秒，約 10 m/s）；超過視為跳點。缺值越久允許的位移越大
@@ -48,11 +54,11 @@ class Config:
     max_shrink_per_s: float = 0.2  # 尺度每秒最多縮小 20%（變大不受限）：跟得上走遠（約 10%/s），跟不上跌倒（< 1 秒內縮短一半）
 
 
-def _to_square(xyz: np.ndarray) -> np.ndarray:
+def _to_square(xyz: np.ndarray, aspect: float = ASPECT) -> np.ndarray:
     """把 x 乘上寬高比，讓 x、y 的單位一致（都是「畫面高度」）。z 與 x 同尺度，一起乘。"""
     out = xyz.copy()
-    out[..., 0] *= ASPECT
-    out[..., 2] *= ASPECT
+    out[..., 0] *= aspect
+    out[..., 2] *= aspect
     return out
 
 
@@ -82,7 +88,7 @@ class StreamingPreprocessor:
         c = self.cfg
         dt = 0.0 if self.prev_t is None else max(t - self.prev_t, 0.0)
         self.prev_t = t
-        xyz = _to_square(lm[:, :3].astype(float))
+        xyz = _to_square(lm[:, :3].astype(float), c.aspect)
 
         # 1. 低信心 / 沒偵測到 → 缺值（visibility 是 NaN 時比較結果為 False，一樣算缺值）
         seen = np.isfinite(xyz).all(1) & (lm[:, 3] >= np.where(CORE, c.core_vis_thr, c.vis_thr))
