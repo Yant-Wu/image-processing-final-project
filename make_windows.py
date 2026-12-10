@@ -23,6 +23,7 @@
     uv run make_windows.py --win 0.5             # 之後比較 0.5 / 1.0 / 1.5
     uv run make_windows.py --subjects 1 2        # 開發用：只做部分受試者
     uv run make_windows.py --min-span 1.0        # min-span ≥ win：開頭不足 win 秒的窗口全部丟掉
+    uv run make_windows.py --check-streaming     # 不重建，只驗證逐幀版 StreamingWindow 和快取完全相同
 
 在程式裡：
     from make_windows import load_windows
@@ -35,6 +36,12 @@
     d["trials"]      DataFrame，每個試次一列：時長、fall_start / impact 的時間、窗口數；算每小時誤報要用時長
     缺值仍是 NaN（整個窗口都沒值的特徵統計量也是 NaN），補值和標準化請在訓練 fold 內做。
 
+    即時系統（一幀一幀）：
+    sw = StreamingWindow(win=1.0)
+    w = sw.step(feats, valid, t)      # feats: StreamingFeatures 的 (F,)；valid: 前處理的 valid
+    w 是 None（窗口還不能用）或 {"X_stat": (F×6,), "X_seq": (win×20, F), "valid_frac", "span_s"}，
+    和離線版同一個結束幀的窗口完全相同
+
 輸出：
     cache/windows_{win}s.npz
 """
@@ -42,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import warnings
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -156,6 +164,77 @@ def windows_for_trial(trial, win: float = WIN_S, hz: int = SEQ_HZ, min_valid: fl
     return out
 
 
+class StreamingWindow:
+    """逐幀版的窗口：每來一幀，輸出以這一幀為結束點的窗口，和 windows_for_trial() 同一個結束幀的結果完全相同。
+
+    和離線版一樣的規則：資料還不到 min_span 秒、或窗口內 valid 幀比例 < min_valid 時，回傳 None。
+    緩衝區只留窗口內的幀，加上窗口開始前的最後一幀（時間戳有洞時，X_seq 的第一個取樣點要沿用它）。"""
+
+    def __init__(self, win: float = WIN_S, hz: int = SEQ_HZ, min_valid: float = MIN_VALID,
+                 min_span: float = MIN_SPAN_S):
+        self.win, self.hz, self.min_valid = win, hz, min_valid
+        self.min_span = min(min_span, win)
+        self.n_seq = int(round(win * hz))
+        self.buf: deque = deque()   # (t, feats, valid)
+        self.t0: float | None = None
+
+    def step(self, feats: np.ndarray, valid: bool, t: float) -> dict | None:
+        if self.t0 is None:
+            self.t0 = t
+        buf = self.buf
+        buf.append((t, np.asarray(feats, float), bool(valid)))
+        while len(buf) >= 2 and buf[1][0] <= t - self.win:
+            buf.popleft()
+        if not t - self.t0 >= self.min_span:
+            return None
+        ts = np.array([b[0] for b in buf])
+        F = np.array([b[1] for b in buf])
+        inside = ts > t - self.win                       # 窗口 = (t − win, t]，和離線版的 searchsorted 一樣
+        valid_frac = float(np.mean([b[2] for b, k in zip(buf, inside) if k]))
+        if valid_frac < self.min_valid:
+            return None
+        X = F[inside][None]
+        stat = _window_stats(X, np.isfinite(X)).reshape(-1)
+        tau = t - (self.n_seq - 1 - np.arange(self.n_seq)) / self.hz
+        j = np.searchsorted(ts, tau, side="right") - 1
+        seq = F[np.maximum(j, 0)]
+        seq[j < 0] = np.nan                              # 早於第一幀的取樣點沒有資料
+        return {"X_stat": stat, "X_seq": seq, "valid_frac": valid_frac, "span_s": min(t - self.t0, self.win)}
+
+
+def check_streaming(win: float = WIN_S, path: Path | None = None) -> tuple[int, int]:
+    """對每個試次逐幀跑 StreamingWindow，和快取裡的窗口比對（X_stat、X_seq、valid_frac、span_s）。
+    跌倒試次撞地之後的幀離線版不存，只比對撞地前。回傳 (相同的試次數, 試次總數)。"""
+    d = load_windows(win, path)
+    cfg, meta = d["cfg"], d["meta"]
+    idx_by_name = meta.groupby("name").indices
+    ok = 0
+    trials = load_all()
+    for x in trials:
+        prep = preprocess(x.skel, x.t)
+        feats, _ = compute_features(prep, x.t)
+        sw = StreamingWindow(cfg["win"], cfg["hz"], cfg["min_valid"], cfg["min_span"])
+        got = {}
+        for i in range(len(x.t)):
+            w = sw.step(feats[i], prep["valid"][i], x.t[i])
+            if w is not None and not (x.is_fall and (x.t[i] >= x.t[x.impact] or i >= x.impact)):
+                got[i] = w
+        idx = idx_by_name.get(x.name, np.array([], int))
+        ef = meta.end_frame.to_numpy()[idx]
+        same = set(got) == set(ef.tolist())
+        if same and len(idx):
+            same = (np.array_equal(np.array([got[e]["X_stat"] for e in ef]).astype(np.float32), d["X_stat"][idx],
+                                   equal_nan=True)
+                    and np.array_equal(np.array([got[e]["X_seq"] for e in ef]).astype(np.float32), d["X_seq"][idx],
+                                       equal_nan=True)
+                    and np.array_equal([got[e]["valid_frac"] for e in ef], meta.valid_frac.to_numpy()[idx])
+                    and np.array_equal([got[e]["span_s"] for e in ef], meta.span_s.to_numpy()[idx]))
+        ok += bool(same)
+        if not same:
+            print(f"  不同：{x.name}")
+    return ok, len(trials)
+
+
 def build(win: float = WIN_S, hz: int = SEQ_HZ, min_valid: float = MIN_VALID, min_span: float = MIN_SPAN_S,
           subjects=None):
     """所有已萃取的試次 → (各窗口陣列 dict, 試次表 DataFrame)。"""
@@ -262,9 +341,14 @@ if __name__ == "__main__":
     ap.add_argument("--min-span", type=float, default=MIN_SPAN_S, help="試次開頭的窗口至少要有幾秒資料")
     ap.add_argument("--subjects", type=int, nargs="*", help="只做這些受試者（預設：所有已萃取的）")
     ap.add_argument("--out", type=Path, help="輸出路徑（預設 cache/windows_{win}s.npz）")
+    ap.add_argument("--check-streaming", action="store_true", help="不重建，只驗證逐幀版和快取完全相同")
     args = ap.parse_args()
 
     warnings.simplefilter("error", RuntimeWarning)
+    if args.check_streaming:
+        ok, n = check_streaming(args.win, args.out)
+        print(f"逐幀版 StreamingWindow vs 快取（win {args.win}s）：{ok}/{n} 個試次完全相同")
+        raise SystemExit(0 if ok == n else 1)
     data, trials = build(args.win, args.hz, args.min_valid, args.min_span, args.subjects)
     path = args.out or out_path(args.win)
     save(data, trials, args.win, args.hz, args.min_valid, args.min_span, path)
