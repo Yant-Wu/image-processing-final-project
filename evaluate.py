@@ -11,11 +11,15 @@
         誤報        警報「從關到開」的次數：日常活動試次的全部，加上跌倒試次在開始跌倒之前的
         每小時誤報  日常活動的誤報次數 ÷ 日常活動中「有窗口的時間」。沒偵測到人、valid 不足而沒有窗口的時段
                     系統本來就不會判斷，不算進分母，否則誤報率會被低估
+    AlarmScanner(meta, trials).scan(prob, thr, n_consec, subjects)
+                    和 alarm_metrics 相同的彙總，但向量化，給 tune_threshold.py 掃大量 (thr, n_consec) 組合用。
+                    thr、n_consec 可以是 {受試者: 值}，巢狀 LOSO 中每位受試者套用自己那一輪挑到的設定
 
 用法：
     from evaluate import window_metrics, alarm_metrics
     wm = window_metrics(meta.label, prob)
     am, per_trial = alarm_metrics(meta, trials, prob, thr=0.5, n_consec=3)
+    sc = AlarmScanner(meta, trials); am = sc.scan(prob, 0.9, 3)          # 和 am 相同（另含撿東西的誤報數）
 """
 from __future__ import annotations
 
@@ -24,7 +28,8 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
 
 FALL_IDS = {1, 2, 3, 4, 5}
-THR = 0.5         # 窗口判為前兆的機率門檻
+PICKUP_ID = 9     # 撿東西：誤報的主要來源，另外計數
+THR = 0.5        # 窗口判為前兆的機率門檻
 N_CONSEC = 3      # 連續幾個窗口超過門檻才發警報；20 fps 時 3 個窗口約 0.1 秒
 LEAD_TARGET_S = 0.2
 
@@ -115,3 +120,81 @@ def alarm_metrics(meta: pd.DataFrame, trials: pd.DataFrame, prob, thr: float = T
         "prefall_false_alarms": int(fall.false_alarms.sum()),
     }
     return summary, per
+
+
+class AlarmScanner:
+    """和 alarm_metrics() 相同的警報邏輯，但向量化：巢狀 LOSO 要對每一輪掃上百組 (thr, n_consec)，逐試次跑太慢。
+
+    建構時把窗口依（試次, end_frame）排好，先算好和門檻無關的量（相鄰關係、日常活動有窗口的時間）。
+    scan() 回傳和 alarm_metrics() 彙總相同的 dict，另加 pickup_false_alarms（撿東西的誤報數）。
+    兩者是否完全一致，由 tune_threshold.py --check 核對。
+    """
+
+    def __init__(self, meta: pd.DataFrame, trials: pd.DataFrame):
+        name = meta.name.to_numpy().astype(str)
+        ef = meta.end_frame.to_numpy()
+        self.order = np.lexsort((ef, name))          # 和 alarm_metrics 一樣：每個試次內依 end_frame 排序
+        name, ef = name[self.order], ef[self.order]
+        self.t_end = meta.t_end.to_numpy()[self.order]
+        self.subject = meta.subject.to_numpy()[self.order]
+        same_trial = np.r_[False, name[1:] == name[:-1]]
+        self.contig = same_trial & np.r_[False, np.diff(ef) == 1]
+        self.tid, names = pd.factorize(name)
+        tr = trials.set_index("name").loc[names]
+        self.t_act = tr.activity.to_numpy()
+        self.t_subj = tr.subject.to_numpy()
+        self.t_fs = tr.t_fall_start.to_numpy(float)
+        self.t_imp = tr.t_impact.to_numpy(float)
+        self.t_fall = np.isin(self.t_act, list(FALL_IDS))
+        # 分母用試次表：一個窗口都沒有的跌倒試次也算漏報（同 alarm_metrics）
+        self.fall_subjects = trials.subject[trials.activity.isin(FALL_IDS)].to_numpy()
+        bounds = np.flatnonzero(np.r_[True, ~same_trial[1:], True])
+        self.covered = np.zeros(len(names))
+        for k, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
+            if not self.t_fall[k]:
+                self.covered[k] = _covered_seconds(self.t_end[a:b], self.contig[a:b])
+
+    def _per_window(self, v) -> np.ndarray | float:
+        """單一值照用；{受試者: 值} 展開成每個窗口一個值（沒列到的受試者是 NaN，比較結果一律 False）。"""
+        if isinstance(v, dict):
+            return pd.Series(self.subject).map(v).to_numpy(float)
+        return v
+
+    def scan(self, prob, thr, n_consec, subjects=None) -> dict:
+        p = np.asarray(prob, float)[self.order]
+        subs = np.unique(self.subject) if subjects is None else np.asarray(list(subjects))
+        thr_w, nc_w = self._per_window(thr), self._per_window(n_consec)
+
+        # 連續計數：一段「相鄰且都超過門檻」的窗口，從這段的起點開始數；中間斷掉（不相鄰或低於門檻）就重來
+        above = np.isin(self.subject, subs) & (p >= thr_w)
+        start = above & ~(self.contig & np.r_[False, above[:-1]])
+        idx = np.arange(len(p))
+        streak = np.where(above, idx - np.maximum.accumulate(np.where(start, idx, -1)) + 1, 0)
+        on = streak >= nc_w
+        rising = on & ~(self.contig & np.r_[False, on[:-1]])
+
+        is_fall = self.t_fall[self.tid]
+        fs, imp = self.t_fs[self.tid], self.t_imp[self.tid]
+        hit = on & is_fall & (self.t_end >= fs) & (self.t_end < imp)
+        first = np.full(len(self.t_act), np.inf)
+        np.minimum.at(first, self.tid[hit], self.t_end[hit])
+        n_fa = np.bincount(self.tid[rising & (~is_fall | (self.t_end < fs))], minlength=len(self.t_act))
+
+        sel = np.isin(self.t_subj, subs)
+        fall_k, adl_k = sel & self.t_fall, sel & ~self.t_fall
+        n_fall = int(np.isin(self.fall_subjects, subs).sum())
+        lead = (self.t_imp - first)[fall_k]
+        det = np.isfinite(lead)
+        adl_h = self.covered[adl_k].sum() / 3600
+        adl_fa = int(n_fa[adl_k].sum())
+        return {
+            "n_fall": n_fall,
+            "sensitivity": det.sum() / n_fall if n_fall else np.nan,
+            "lead_median_s": float(np.median(lead[det])) if det.any() else np.nan,
+            "lead_ge_200ms": (lead[det] >= LEAD_TARGET_S).sum() / n_fall if n_fall else np.nan,
+            "adl_hours": adl_h,
+            "adl_false_alarms": adl_fa,
+            "fa_per_hour": adl_fa / adl_h if adl_h > 0 else np.nan,
+            "prefall_false_alarms": int(n_fa[fall_k].sum()),
+            "pickup_false_alarms": int(n_fa[adl_k & (self.t_act == PICKUP_ID)].sum()),
+        }
