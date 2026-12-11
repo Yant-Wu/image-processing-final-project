@@ -30,11 +30,14 @@ cache/windows_{win}s.npz
    ▼
 交付用的門檻 outputs/tune_threshold/deploy_*.json
    │  步驟 8  export_model.py        用全部受試者重新訓練，打包成 models/fall_{模型}_{win}s/
+   │  步驟 9  activity.py            第二個輸出：2 秒窗口辨識 11 種活動 → models/activity_xgb_2.0s/
    ▼
 detector.py（FallDetector）→ 即時系統 → LINE Bot
    ▼
-跌倒前兆警報
+跌倒前兆警報 + 目前的活動
 ```
+
+步驟 10 的實驗（標註檢查、消融、URFD 跨資料集）和報告圖表不在主流程上，是用來分析和寫報告的。
 
 **所有步驟共通的三個原則**
 
@@ -307,7 +310,7 @@ uv run detector.py --bundle models/fall_xgb_1.0s
 - **`export_model.py`**：用全部 17 位受試者重新訓練，打包成 `models/fall_{模型}_{win}s/`，預期表現就是步驟 7b 的巢狀 LOSO 成績。
   - 每個資料夾有模型檔和 `config.json`。
   - `config.json` 記錄窗口長度、特徵順序、標準化參數、警報門檻和它的來源（`thr_source`）、訓練時的 git commit、LOSO 結果、巢狀 LOSO 結果（`nested_loso`）和檔案的 SHA-256。
-- **`detector.py`**：每個試次從原始骨架逐幀跑，和「離線窗口 → 同一個模型」的結果比對，並量每幀耗時。
+- **`detector.py`**：每個試次從原始骨架逐幀跑，和「離線窗口 → 同一個模型」的結果比對，並量每幀耗時。旁邊有活動辨識模型（步驟 9）時，也逐幀比對它的 11 類機率；加 `--activity none` 只驗證前兆模型。
 - **警報門檻的來源**，依優先順序：
   1. 命令列的 `--thr`、`--n-consec`：手動指定，只供測試，不能寫進報告。
   2. 步驟 7b 的 `deploy_*.json`：正式的門檻。XGBoost 是 0.998、連續 1 個窗口；RF 是 0.7、連續 3 個窗口。
@@ -316,12 +319,126 @@ uv run detector.py --bundle models/fall_xgb_1.0s
 
 | 模型資料夾 | 大小 | 每幀耗時（不含 MediaPipe） | 逐幀 vs 離線 |
 |---|---|---|---|
-| `fall_xgb_1.0s`（預設） | 0.9 MB | 0.25 ms | 391 個試次完全相同（門檻 0.9 / 3 和 0.998 / 1 都驗證過） |
-| `fall_rf_1.0s` | 5.6 MB | 4.8 ms | 46 個試次完全相同（受試者 1、2） |
-| `fall_cnn_1.0s` | 0.1 MB | 0.26 ms | 69 個試次警報相同，機率差 < 1e-6（受試者 1–3） |
-| `fall_vit_1.0s` | 0.1 MB | 0.32 ms | 69 個試次警報相同，機率差 < 1e-6（受試者 1–3） |
+| `fall_xgb_1.0s`（預設） | 0.9 MB | 0.24 ms | 391 個試次完全相同（門檻 0.9 / 3 和 0.998 / 1 都驗證過） |
+| `fall_xgb_1.0s` + `activity_xgb_2.0s` | 0.9 + 8.4 MB | 0.61 ms（兩個合計） | 391 個試次，前兆和活動辨識的輸出都完全相同 |
+| `fall_rf_1.0s` | 5.6 MB | 4.7 ms | 69 個試次完全相同（受試者 1–3） |
+| `fall_cnn_1.0s` | 0.1 MB | 0.16 ms | 69 個試次一致，機率差 < 1e-6（受試者 1–3） |
+| `fall_vit_1.0s` | 0.1 MB | 0.22 ms | 69 個試次一致，機率差 < 1e-6（受試者 1–3） |
 
 神經網路一次算一批和一次算一個時，浮點數的最後幾位可能不同，所以只比到 1e-5。
+
+## 步驟 9：活動辨識（雙輸出）
+
+```bash
+uv run activity.py
+```
+
+```bash
+uv run activity.py --export
+```
+
+前兆模型只回答「是不是正在跌倒」；這一步用比較長的窗口回答「現在在做什麼」（UP-Fall 的 11 種活動），對應提案的雙輸出。
+
+- **特徵和窗口**：和前兆模型同一套 12 個特徵、同一套窗口統計量，窗口長度事先固定為 2 秒，所以即時版可以共用前處理和特徵。
+- **標籤用逐幀的官方標籤，不是試次的活動編號**：跌倒試次開始跌倒之前是站著、撞地之後是躺著，用試次編號會把這些都標成「跌倒」。未定義的標籤 20 不納入。
+- **模型和評估**：XGBoost（參數同前兆模型）、類別權重平衡、LOSO 17 輪。
+
+| 窗口 | 11 類 macro-F1 | 受試者平均 | accuracy | 7 類 macro-F1（5 種跌倒合併） |
+|---|---|---|---|---|
+| 1 秒 | 0.826 | 0.817 ± 0.045 | 0.928 | 0.924 |
+| **2 秒（正式）** | **0.835** | 0.825 ± 0.039 | 0.931 | 0.926 |
+| 3 秒 | 0.827 | 0.814 ± 0.047 | 0.926 | 0.923 |
+
+- **日常活動 0.88–0.99，5 種跌倒 0.61–0.80**：跌倒類別彼此混淆，也常被判成躺著或站著，因為 2 秒窗口會跨過跌倒前後。提案目標 macro-F1 ≥ 0.85 還差一點。
+- **`--export`**：用全部受試者訓練，存到 `models/activity_xgb_2.0s/`。`FallDetector` 會自動讀它，見[即時系統怎麼串](#即時系統怎麼串)。
+- 加 `--win 1.0 3.0` 做窗口長度的敏感度分析。
+
+| 產出 | 內容 |
+|---|---|
+| `cache/activity_windows_{win}s.npz` | 窗口和標籤 |
+| `cache/oof/activity_xgb_{win}s.npz` | 每個窗口在 LOSO 中的 11 類機率 |
+| `outputs/activity/` | `results.csv`、`per_class_*.csv`、`confusion_*.csv` / `.png` |
+
+## 步驟 10：實驗與分析
+
+需要的前置步驟：標註檢查要先跑步驟 7b；消融只需要步驟 6 的窗口；URFD 要先有步驟 8 匯出的模型。
+
+### 官方「開始跌倒」標註的檢查
+
+```bash
+uv run check_labels.py --sheets 8
+```
+
+- **用和模型無關的方式估「動作開始」**：從撞地往回找最後一段靜止。
+  - 骨架：傾角變化率、髖部垂直速度都低於站立試次的第 99 百分位數。
+  - 腰帶 IMU：加速度大小在 1 ± 0.15 g 以內。
+- **官方標註因受試者而不一致**：骨架動作開始 − 官方起點的中位數是 −0.11 秒（188/255 個試次估得到）。51% 的試次官方標得比動作晚 0.1 秒以上，33% 標得比動作早。
+- **比官方起點早的 12 次警報，有 10 次發生在骨架動作開始之後**，預覽影片也確認當時人已經在跌。如果把起點改成「官方和動作開始取早的」，sensitivity 0.988 → 0.992，這類警報 12 → 2 次。正式成績仍然用官方標註。
+- 產出 `outputs/check_labels/`：`onsets.csv`、`onset_hist.png`、`sheet_*.jpg`（預覽截圖）。
+
+### 消融實驗
+
+```bash
+uv run ablation.py
+```
+
+變體事先固定。每個變體都跑 XGBoost、1 秒窗口的 LOSO：
+
+| 變體 | PR-AUC | 誤報/小時（0.5 / 3） | 誤報/小時（交付規則） |
+|---|---|---|---|
+| 完整 | 0.953 | 16.9 | 2.4 |
+| 拿掉平滑 | 0.952 | 14.5 | 3.2 |
+| 拿掉清洗 | 0.952 | 18.6 | 0.8 |
+| 拿掉尺度正規化 | 0.958 | 7.2 | 1.6 |
+| 拿掉 `hip_vx_abs` | 0.935 | 29.8 | 10.5 |
+| 只用姿勢特徵 | 0.906 | 47.5 | 20.1 |
+| 只用速度特徵 | 0.939 | 38.6 | 4.0 |
+
+- **特徵的影響很明顯**：速度特徵比姿勢特徵重要；拿掉 `hip_vx_abs` 後誤報變成 4 倍，代表模型很依賴側面看得到的水平移動。
+- **前處理三項在 UP-Fall 上差異都在雜訊內**：UP-Fall 只有一支固定鏡頭。尺度正規化的重要性要到 URFD 上才看得出來（下一節）。
+- 「交付規則」欄是在同一份 LOSO 機率上挑門檻，偏樂觀，只用來比較變體之間的差異。
+- 產出 `cache/ablation/`（前處理變體的窗口）、`outputs/ablation/results.csv`。
+
+### 跨資料集：URFD
+
+```bash
+uv run urfd.py --download
+```
+
+```bash
+uv run urfd.py --bundle models/fall_xgb_1.0s models/fall_rf_1.0s --compare-norm
+```
+
+- **URFD**：Kwolek & Kepski 2014，CC BY-NC-SA 4.0（只限非商業的學術用途）。30 段跌倒、40 段日常活動（共 3.5 分鐘），用 Kinect RGB 鏡頭 0（平行地面）。
+- **`--download`**：約 4.3 GB。每段「下載 → 解壓 → MediaPipe 萃取骨架 → 刪掉影像」，中斷後重跑會跳過已完成的。
+- **模型和門檻都不重新訓練、不改**，對 URFD 是完全獨立的測試。
+
+| 模型 | 門檻 / 連續 | 跌倒 sensitivity | 日常活動誤報 | ROC-AUC | PR-AUC |
+|---|---|---|---|---|---|
+| XGBoost | 0.998 / 1 | 0.433 | 0 次 | 0.886 | 0.671 |
+| RF | 0.7 / 3 | 0.400 | 1 次 | 0.882 | 0.627 |
+| XGBoost，拿掉尺度正規化 | 0.98 / 2 | 0.633 | 21 次 | 0.803 | 0.469 |
+
+- **0.998 在新資料上太嚴**：模型還分得出跌倒，但機率沒有 UP-Fall 那麼極端。同一份機率換門檻（只用來說明，不能拿來在 URFD 上挑門檻）：0.9 時 sensitivity 0.83、誤報 11 次；0.99 時 0.60、1 次。部署到新環境前，要用新環境的資料重新挑門檻。
+- **尺度正規化對跨環境是必要的**：拿掉之後，不管門檻設多少，誤報都在 6–38 次。
+- URFD 的「正在跌倒」每一段都固定標 30 幀（約 1 秒），所以 lead time 只能當參考。
+- 產出 `rawdata/urfd/`（官方標註和時間戳）、`cache/urfd/skeletons/`、`outputs/urfd/`（`results.csv`、`trials_*.csv`、`threshold_sweep_*.csv`）。
+
+## 報告圖表與 demo 影片
+
+```bash
+uv run report_figures.py
+```
+
+```bash
+uv run demo.py --name S2A1T1C1 S2A9T1C1
+```
+
+- **`report_figures.py`**：從各步驟存的結果檔產生 6 張圖和一份 `tables.md`，不重新訓練。缺哪一步的結果就跳過那張圖或表。
+- **`demo.py`**：在預覽影片上疊加骨架、前兆機率曲線、警報和目前的活動。
+  - 預設**排除該受試者**重新訓練前兆和活動辨識模型，畫面上是模型沒看過這個人時的表現。
+  - 加 `--no-holdout` 就直接用 `models/` 裡的模型。
+- 產出 `outputs/report/`（`fig_*.png`、`tables.md`）、`outputs/demo/*.mp4`。
 
 ## 即時系統怎麼串
 
@@ -341,10 +458,13 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 | `frame_size` | 鏡頭的寬和高，用來換算 x 的比例。16:9 的鏡頭如果沿用 640×480，傾角會少算一半 |
 | `prob` | 前兆機率（0–1）。剛開始資料不到 0.5 秒、或窗口內能用的幀少於 80% 時是 NaN |
 | `alarm` | 連續 `n_consec` 個窗口的機率 ≥ `thr` 時為 True。`prob` 是 NaN 時一律 False，連續計數也歸零。`thr`、`n_consec` 讀模型資料夾的 `config.json`，XGBoost 是 0.998、連續 1 個窗口（見步驟 7b） |
+| `det.activity` | 第二個輸出：目前的活動名稱，例如 `'walking'`、`'picking_up'`（見步驟 9）。2 秒窗口的資料還不夠時是 `None`；11 類的機率在 `det.last["activity_probs"]` |
 
+- **活動辨識模型是自動找的**：預設 `activity="auto"`，會讀前兆模型資料夾旁邊的 `models/activity_xgb_2.0s/`；找不到就不開，`det.activity` 一律是 `None`，其他照常運作。要指定別的資料夾就傳 `activity="路徑"`，不要活動辨識就傳 `activity=None`。`step()` 的回傳值不變。
 - **MediaPipe 設定要和訓練時一樣**：`pose_landmarker_full`（組內共用的檔案）、VIDEO 模式、`num_poses=1`。
 - **換模型只要換資料夾**，例如 `models/fall_cnn_1.0s`。
 - **門檻可以在建構時覆蓋**：`FallDetector(..., thr=0.8, n_consec=5)`。但改了之後就不是步驟 7b 評估過的設定，誤報率和 lead time 都會變。
+- **換拍攝環境時，0.998 可能太嚴**：在 URFD 上，同一個模型的機率沒有 UP-Fall 那麼極端，sensitivity 從 0.988 掉到 0.433（見步驟 10）。webcam 實測如果發現跌倒常常沒警報，要回報，用新環境的資料重新挑門檻，不要自己隨意調。
 - **模型資料夾不在 git 裡**，從雲端硬碟取得後放在 `models/` 底下。
 - 換影片，或鏡頭中斷很久之後，呼叫 `det.reset()`。
 - `FallDetector` 內部依序是 `StreamingPreprocessor` → `StreamingFeatures` → `StreamingWindow` → 模型；需要中間結果時，看 `det.last`。
@@ -364,7 +484,13 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 | `nets.py` | 步驟 7、8：神經網路結構，訓練和推論共用 |
 | `tune_threshold.py` | 步驟 7b：巢狀 LOSO 挑警報門檻和連續窗口數 |
 | `export_model.py` | 步驟 8：用全部受試者訓練並打包模型，門檻讀步驟 7b 的結果 |
-| `detector.py` | 步驟 8：即時偵測介面 `FallDetector` |
+| `detector.py` | 步驟 8、9：即時偵測介面 `FallDetector`（前兆警報 + 活動辨識） |
+| `activity.py` | 步驟 9：活動辨識的窗口、LOSO 評估、匯出 |
+| `check_labels.py` | 步驟 10：檢查官方「開始跌倒」標註的時間點 |
+| `ablation.py` | 步驟 10：消融實驗 |
+| `urfd.py` | 步驟 10：URFD 跨資料集測試（下載、萃取骨架、評估） |
+| `report_figures.py` | 報告用的圖和表 |
+| `demo.py` | 離線 demo 影片 |
 | `day1_inspect.py` | 早期檢查 Zenodo 版 3D Skeletons 資料格式用，目前的流程沒有用到 |
 | `upfall_download_list.csv` | 要下載的 391 個試次和優先順序 |
 | `upfall_links_all.csv` | UP-Fall 全部檔案的下載連結 |
@@ -374,12 +500,13 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 | 資料夾 | 內容 | 怎麼產生 |
 |---|---|---|
 | `rawdata_upfall/` | `CompleteDataSet.csv` | 步驟 1 |
+| `rawdata/urfd/` | URFD 的官方標註和各段時間戳 | 步驟 10 |
 | `skeletons/` | 骨架 CSV（另外用雲端硬碟分享） | 步驟 2 |
 | `previews/` | 預覽影片 | 步驟 2 |
-| `models/` | MediaPipe 模型、匯出的模型資料夾 | 共用檔案；步驟 8 |
+| `models/` | MediaPipe 模型、匯出的模型資料夾（`fall_*`、`activity_xgb_2.0s`） | 共用檔案；步驟 8、9 |
 | `videos/` | 測試影片、`labels.csv`、`timestamps.csv` | 雲端硬碟 |
-| `cache/` | `trials.pkl`、`windows_*.npz`、`oof/`、`nested/` | 步驟 3、6、7、7b |
-| `outputs/` | 檢查用的圖、萃取紀錄、baseline 結果表、`tune_threshold/`（含交付用的門檻 `deploy_*.json`） | 各步驟 |
+| `cache/` | `trials.pkl`、`windows_*.npz`、`oof/`、`nested/`、`activity_windows_*.npz`、`ablation/`、`urfd/` | 步驟 3、6、7、7b、9、10 |
+| `outputs/` | 檢查用的圖、萃取紀錄、各步驟的結果表（含交付用的門檻 `tune_threshold/deploy_*.json`）、`report/`、`demo/` | 各步驟 |
 
 ## UP-Fall 活動編號
 
@@ -405,8 +532,11 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 - [x] Baseline：RF / XGBoost
 - [x] Baseline：1D-CNN / ViT
 - [x] 在訓練資料內挑門檻（巢狀 LOSO）：XGBoost 誤報從每小時 16.9 次降到 1.6 次（目標 ≤ 1，資料量不足以確認）
-- [ ] 確認官方「開始跌倒」的標註是否偏晚
-- [ ] 雙輸出：長窗口活動辨識
+- [x] 雙輸出：長窗口活動辨識，11 類 macro-F1 0.835（目標 0.85）
+- [x] 確認官方「開始跌倒」的標註：因受試者而不一致
+- [x] 消融實驗
+- [x] URFD 跨資料集測試
+- [x] 報告圖表、demo 影片
 - [ ] 即時系統與 LINE Bot 整合
 
 ## 資料與參考
@@ -414,3 +544,4 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 - **UP-Fall Detection Dataset**：Martínez-Villaseñor et al., *UP-Fall Detection Dataset: A Multimodal Approach*, Sensors 2019。https://sites.google.com/up.edu.mx/har-up/
 - **PreFallKD**：Chi et al., *PreFallKD: Pre-Impact Fall Detection via CNN-ViT Knowledge Distillation*, ICASSP 2023。本專案只參考它的方法，沒有複製它的程式碼。
 - **MediaPipe Pose Landmarker**：Google，Apache 2.0 授權。
+- **UR Fall Detection Dataset（URFD）**：Kwolek & Kepski, *Human fall detection on embedded platform using depth maps and wireless accelerometer*, Computer Methods and Programs in Biomedicine 117(3), 2014。CC BY-NC-SA 4.0，只用於非商業的學術用途。http://fenix.ur.edu.pl/~mkepski/ds/uf.html
