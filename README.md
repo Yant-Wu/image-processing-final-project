@@ -471,6 +471,19 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 - 換影片，或鏡頭中斷很久之後，呼叫 `det.reset()`。
 - `FallDetector` 內部依序是 `StreamingPreprocessor` → `StreamingFeatures` → `StreamingWindow` → 模型；需要中間結果時，看 `det.last`。
 
+### 攝影機、影片與 LINE 警報
+
+在專案根目錄執行 `uv sync`。要收通知，先用手機將官方帳號加為好友，再依 `.env.example` 的欄位建立本機 `.env`。將 Messaging API 的 Channel access token 填入 `LINE_CHANNEL_ACCESS_TOKEN`，同一個 channel 的收件者 User ID 填入 `LINE_USER_ID`。
+
+```bash
+uv run app/webcam.py --camera 0 --line
+uv run app/webcam.py --video videos/S2A1T1C1.mp4 --line
+```
+
+省略 `--line` 即只做本機偵測。影片可加 `--headless` 關閉預覽，有預覽時按 Q 或 Esc 結束。UP-Fall 影片使用 `videos/timestamps.csv`，終端機顯示第一次警報的幀號（從 0 起算）與來源秒數。影片推播會標明「影片測試」。
+
+每次警報開始時才嘗試推播，兩次嘗試至少間隔 30 秒，以實際經過的時間計算。等待 LINE 回應時，影像偵測持續執行。
+
 ## 檔案說明
 
 | 檔案 | 功能 |

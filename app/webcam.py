@@ -18,6 +18,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from features import FEATURE_NAMES
+from app.line_alert import LineAlerts
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,9 +103,12 @@ def run(args):
     timestamps = load_timestamps(args.video, args.timestamps) if args.video is not None else None
     source = args.camera if args.video is None else str(args.video)
     cap = cv2.VideoCapture(source)
+    alerts = None
     try:
         if not cap.isOpened():
             raise RuntimeError(f"Cannot open input: {source}")
+        if args.line:
+            alerts = LineAlerts(ROOT / ".env")
         if args.video is None:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -123,7 +127,8 @@ def run(args):
         first_t = None
         det = None
         frame_size = None
-        first_alarm_reported = False
+        previous_alarm = False
+        alarm_events = 0
 
         with vision.PoseLandmarker.create_from_options(options) as landmarker:
             started = time.monotonic()
@@ -161,9 +166,15 @@ def run(args):
                 result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), last_ms)
                 landmarks = landmark_array(result)
                 prob, alarm = det.step(landmarks, t)
-                if args.video is not None and alarm and not first_alarm_reported:
-                    print(f"第一次警報：第 {frames} 幀，{t:.6f} 秒", flush=True)
-                    first_alarm_reported = True
+                if alarm and not previous_alarm:
+                    alarm_events += 1
+                    when = f"第 {frames} 幀，{t:.6f} 秒"
+                    if args.video is not None and alarm_events == 1:
+                        print(f"第一次警報：{when}", flush=True)
+                    if alerts is not None:
+                        label = f"影片測試（{args.video.name}）" if args.video else "即時攝影機"
+                        alerts.notify(f"【{label}】偵測到疑似跌倒前兆。{when}")
+                previous_alarm = alarm
                 values = det.last["features"]
                 tilt, hip_vy = values[tilt_index], values[hip_vy_index]
                 if math.isfinite(tilt):
@@ -185,10 +196,13 @@ def run(args):
         if args.video is not None and timestamps is None and frames > 1 and first_t == previous_t:
             raise RuntimeError("The video decoder returned no advancing timestamps (CAP_PROP_POS_MSEC).")
         print(f"Frames: {frames} | Person detected: {detected}/{frames} | Processing FPS: {frames / elapsed:.2f}")
+        print(f"Alarm events: {alarm_events}")
         print(f"Max tilt: {peak_tilt:.2f} deg" if math.isfinite(peak_tilt) else "Max tilt: n/a")
         print(f"Max hip_vy: {peak_hip_vy:.2f} torso/s" if math.isfinite(peak_hip_vy) else "Max hip_vy: n/a")
     finally:
         cap.release()
+        if alerts is not None:
+            alerts.close()
         if not args.headless:
             cv2.destroyAllWindows()
 
@@ -200,6 +214,7 @@ def main():
     source.add_argument("--video", type=Path, help="Video file; UP-Fall filenames use videos/timestamps.csv")
     parser.add_argument("--timestamps", type=Path, help="Override the source timestamps CSV for --video")
     parser.add_argument("--headless", action="store_true", help="Process a video without a preview window")
+    parser.add_argument("--line", action="store_true", help="Send LINE push notifications on fall alarms")
     args = parser.parse_args()
     if args.headless and args.video is None:
         parser.error("--headless requires --video.")
