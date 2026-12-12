@@ -10,4 +10,6 @@ dependencies = [
     "opencv-python>=5.1.0.95",
     "pandas>=3.1.2",
     "scikit-learn>=1.9.1",
+    "torch>=2.15.0",
+    "xgboost>=3.4.1",
 ]

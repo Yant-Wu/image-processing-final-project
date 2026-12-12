@@ -15,6 +15,13 @@ cache/
 *.mp4
 *.log
 
+# 測試影片與標註（UP-Fall 預覽影片、labels.csv、timestamps.csv，用雲端硬碟分享）
+# 放在 videos/ 底下的 CSV 也要擋住；webcam 錄影可能是 .mov / .avi / .mkv
+videos/
+*.mov
+*.avi
+*.mkv
+
 # 訓練產物（模型權重、實驗紀錄）
 checkpoints/
 runs/
