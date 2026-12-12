@@ -10,7 +10,7 @@
         fig_ablation.png       消融：PR-AUC、交付規則下的每小時誤報（兩張子圖，各自一個軸）
         fig_activity_confusion.png  活動辨識的混淆矩陣（win 2.0）
         fig_onset.png          官方「開始跌倒」標註 vs 骨架 / IMU 估的動作開始
-    表：outputs/report/tables.md（baseline、正式門檻、活動辨識、消融、標註檢查、URFD）
+    表：outputs/report/tables.md（baseline、正式門檻、specificity、活動辨識、消融、標註檢查、URFD）
 
 用法：
     uv run report_figures.py
@@ -34,6 +34,10 @@ BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
 CRITICAL = "#dc3c3d"
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 CJK_FONTS = ["PingFang TC", "Heiti TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Arial Unicode MS", "DejaVu Sans"]
+ADL_MIN = 6   # UP-Fall 活動編號 6–11 是日常活動
+# specificity 表要列的 baseline：(模型, 結果所在的資料夾)
+SPEC_BASELINES = (("rf", "baseline_ml"), ("xgb", "baseline_ml"), ("cnn", "baseline_dl"),
+                  ("lstm", "baseline_dl"), ("vit", "baseline_dl"))
 VARIANT_NAMES = {"full": "完整", "no_smoothing": "拿掉平滑", "no_cleaning": "拿掉清洗", "no_scale_norm": "拿掉尺度正規化",
                  "no_hip_vx": "拿掉 hip_vx_abs", "posture_only": "只用姿勢特徵", "motion_only": "只用速度特徵"}
 
@@ -216,6 +220,45 @@ def _md(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+def specificity_table(win: float = 1.0) -> pd.DataFrame | None:
+    """提案寫要和文獻比 sensitivity、specificity，這裡用已存的 LOSO 機率算，不重新訓練。
+
+    窗口層次：每個窗口單獨判斷（機率 ≥ 門檻），不看連續窗口數，文獻多半這樣算。
+    日常活動試次：整段都沒有觸發警報的比例，警報規則（含連續窗口數）和各自的結果檔相同。
+    巢狀 LOSO 每一輪的門檻不同，每個窗口用它所屬那一輪挑到的門檻。
+    """
+    from make_windows import load_windows
+    try:
+        meta = load_windows(win)["meta"]
+    except FileNotFoundError:
+        return None
+    y, subject = meta.label.to_numpy(), meta.subject.to_numpy()
+    rows = []
+
+    def add(model: str, setting: str, prob: np.ndarray, thr, trials_csv: Path) -> None:
+        pred = prob >= thr
+        t = _read(trials_csv)
+        adl = None if t is None else t[(t.activity >= ADL_MIN) & (t.n_win > 0)]   # 沒有任何窗口的試次無法判斷
+        rows.append({"模型": model, "門檻": setting,
+                     "窗口 sensitivity": f"{pred[y == 1].mean():.3f}",
+                     "窗口 specificity": f"{(~pred[y == 0]).mean():.4f}",   # 差異在小數第 3 位以後
+                     "日常活動試次 specificity": "—" if adl is None else
+                     f"{(adl.false_alarms == 0).sum()}/{len(adl)}（{(adl.false_alarms == 0).mean():.3f}）"})
+
+    for model, folder in SPEC_BASELINES:
+        f = ROOT / "cache" / "oof" / f"{model}_{win}s.npz"
+        if f.exists():
+            add(model, "0.5（固定）", np.load(f)["prob"], 0.5, ROOT / "outputs" / folder / f"trials_{model}_{win}s.csv")
+    for model in ("xgb", "rf"):
+        f = ROOT / "cache" / "nested" / f"{model}_{win}s.npz"
+        c = _read(ROOT / "outputs" / "tune_threshold" / f"choices_{model}_{win}s.csv")
+        if f.exists() and c is not None:
+            thr = c.set_index("subject").thr.reindex(subject).to_numpy()
+            add(model, "巢狀 LOSO", np.load(f)["outer"], thr,
+                ROOT / "outputs" / "tune_threshold" / f"trials_{model}_{win}s.csv")
+    return pd.DataFrame(rows) if rows else None
+
+
 def tables(skipped: list) -> str:
     out = ["# 報告用表格（由 report_figures.py 從結果檔產生）", ""]
     base = [x for x in (_read(ROOT / "outputs" / "baseline_ml" / "results.csv"),
@@ -239,6 +282,14 @@ def tables(skipped: list) -> str:
             "誤報次數": t.adl_false_alarms, "交付門檻 / 連續": [f"{a} / {b}" for a, b in zip(t.deploy_thr, t.deploy_n_consec)]})), ""]
     else:
         skipped.append("正式門檻表")
+    sp = specificity_table()
+    if sp is not None:
+        out += ["## Specificity（1 秒窗口，和文獻比較用）", "",
+                "- 窗口層次：每個窗口單獨判斷（機率 ≥ 門檻），不看連續窗口數，文獻多半這樣算。",
+                "- 日常活動試次：整段都沒有觸發警報的比例，警報規則和上面兩張表相同；分母不含完全沒有窗口的試次。",
+                "- 巢狀 LOSO 每一輪的門檻不同，每個窗口用它所屬那一輪挑到的門檻。", "", _md(sp), ""]
+    else:
+        skipped.append("specificity 表")
     a = _read(ROOT / "outputs" / "activity" / "results.csv")
     pc = _read(ROOT / "outputs" / "activity" / "per_class_2.0s.csv")
     if a is not None:

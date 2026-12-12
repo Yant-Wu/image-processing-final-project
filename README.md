@@ -2,7 +2,7 @@
 
 用一般攝影機拍到的人體骨架，在**身體撞到地面之前**判斷出「這個人正在跌倒」，再透過 LINE Bot 發出警報。
 
-方法參考 PreFallKD（ICASSP 2023）：原論文用穿戴式感測器（IMU），這裡改成用 MediaPipe 從影像抓出的 33 個骨架點。
+問題定義參考 PreFallKD（ICASSP 2023）：在「開始跌倒」到「撞地」之間發出警報，並用 lead time 評估能提早多久。原論文用穿戴式感測器（IMU）和知識蒸餾；這裡改成用 MediaPipe 從影像抓出的 33 個骨架點。蒸餾沒有做：時序模型（1D-CNN、LSTM、ViT）都沒有比 XGBoost 好，沒有值得蒸餾的老師模型（見步驟 7）。
 
 ## 整體流程
 
@@ -23,7 +23,7 @@ Trial（骨架 + 標籤）
    │  步驟 6  make_windows.py        切滑動窗口、標註前兆
    ▼
 cache/windows_{win}s.npz
-   │  步驟 7  baseline_ml.py / baseline_dl.py   RF、XGBoost、1D-CNN、ViT，用 LOSO 評估
+   │  步驟 7  baseline_ml.py / baseline_dl.py   RF、XGBoost、1D-CNN、LSTM、ViT，用 LOSO 評估
    ▼
 評估結果
    │  步驟 7b tune_threshold.py      巢狀 LOSO 挑警報門檻和連續窗口數
@@ -223,7 +223,7 @@ uv run baseline_dl.py --win 1.0
 ```
 
 - `baseline_ml.py`：Random Forest、XGBoost，用 `X_stat`。
-- `baseline_dl.py`：1D-CNN、時間序列 ViT，用 `X_seq`；加 `--models lstm` 也可以跑 LSTM。網路結構在 `nets.py`。
+- `baseline_dl.py`：1D-CNN、時間序列 ViT，用 `X_seq`；LSTM 要另外加 `--models lstm`（約 7 分鐘）。網路結構在 `nets.py`。
 
 兩支都用一樣的評估方式，數字可以直接比較：
 
@@ -245,11 +245,12 @@ uv run baseline_dl.py --win 1.0
 | RF | 0.934 ± 0.026 | 98.8% | 712 ms | 97.6% | 13.7 |
 | XGBoost | 0.935 ± 0.028 | 99.2% | 728 ms | 98.0% | 16.9 |
 | 1D-CNN | 0.910 ± 0.053 | 98.8% | 795 ms | 97.6% | 38.6 |
+| LSTM | 0.888 ± 0.073 | 99.2% | 804 ms | 98.0% | 90.2 |
 | ViT | 0.904 ± 0.059 | 99.2% | 781 ms | 97.6% | 41.1 |
 
 - **窗口長度影響不大**：RF / XGBoost 在 0.5 / 1.0 / 1.5 秒之間的差異都在 ±0.01 以內。
-- **時序模型沒有比較好**：CNN / ViT 比較早觸發，lead time 較長、recall 較高，但誤報也比較多。PR-AUC 不受門檻影響：XGBoost 0.953、RF 0.945、CNN 0.939、ViT 0.933。
-- **誤報大多來自「撿東西」**，四個模型都一樣。門檻 0.5 太低，改用步驟 7b 挑的門檻後，XGBoost 降到每小時 1.6 次。
+- **時序模型沒有比較好**：CNN / LSTM / ViT 比較早觸發，lead time 較長、recall 較高，但誤報也比較多，LSTM 最多。PR-AUC 不受門檻影響：XGBoost 0.953、RF 0.945、LSTM 0.945、CNN 0.939、ViT 0.933。
+- **誤報大多來自「撿東西」**，每個模型都一樣。門檻 0.5 太低，改用步驟 7b 挑的門檻後，XGBoost 降到每小時 1.6 次。
 
 | 產出 | 內容 |
 |---|---|
@@ -435,6 +436,7 @@ uv run demo.py --name S2A1T1C1 S2A9T1C1
 ```
 
 - **`report_figures.py`**：從各步驟存的結果檔產生 6 張圖和一份 `tables.md`，不重新訓練。缺哪一步的結果就跳過那張圖或表。
+  - `tables.md` 另外有一張 specificity 表，和文獻比較用：窗口層次（每個窗口單獨判斷），以及日常活動試次整段沒有警報的比例。
 - **`demo.py`**：在預覽影片上疊加骨架、前兆機率曲線、警報和目前的活動。
   - 預設**排除該受試者**重新訓練前兆和活動辨識模型，畫面上是模型沒看過這個人時的表現。
   - 加 `--no-holdout` 就直接用 `models/` 裡的模型。
@@ -530,7 +532,8 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 - [x] 切窗口並標註前兆 `make_windows.py`
 - [x] 即時偵測介面：一次處理一幀的窗口、`detector.py`、模型匯出
 - [x] Baseline：RF / XGBoost
-- [x] Baseline：1D-CNN / ViT
+- [x] Baseline：1D-CNN / LSTM / ViT
+- [x] specificity（和文獻比較用，見 `outputs/report/tables.md`）
 - [x] 在訓練資料內挑門檻（巢狀 LOSO）：XGBoost 誤報從每小時 16.9 次降到 1.6 次（目標 ≤ 1，資料量不足以確認）
 - [x] 雙輸出：長窗口活動辨識，11 類 macro-F1 0.835（目標 0.85）
 - [x] 確認官方「開始跌倒」的標註：因受試者而不一致
