@@ -506,6 +506,8 @@ uv run app/webcam.py --video videos/S2A1T1C1.mp4 --line
 | `urfd.py` | 步驟 10：URFD 跨資料集測試（下載、萃取骨架、評估） |
 | `report_figures.py` | 報告用的圖和表 |
 | `demo.py` | 離線 demo 影片 |
+| `app/webcam.py` | 讀取攝影機或影片，逐幀擷取骨架並呼叫 `FallDetector`，顯示骨架與警報狀態 |
+| `app/line_alert.py` | 在背景透過 LINE Messaging API 推播跌倒前兆警報，兩次推播嘗試至少間隔 30 秒 |
 | `day1_inspect.py` | 早期檢查 Koffi et al. 的 3D 骨架資料（見[資料與參考](#資料與參考)）格式用，目前的流程沒有用到 |
 | `upfall_download_list.csv` | 要下載的 391 個試次和優先順序 |
 | `upfall_links_all.csv` | UP-Fall 全部檔案的下載連結 |
