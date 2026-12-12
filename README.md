@@ -286,7 +286,7 @@ uv run tune_threshold.py --model xgb rf
 - **剩下的誤報都是撿東西**：彎腰剛開始時軀幹快速前傾，看起來很像跌倒剛開始。
 - **還不能確定有沒有達到「每小時 ≤ 1 次」**：日常活動只有 1.24 小時，2 次誤報的 95% 信賴區間是每小時 0.2–5.8 次。
 - **RF 的誤報降不下來**：它的機率是 300 棵樹投票的比例，刻度比較粗，門檻一調高 sensitivity 就低於 0.95。
-- **比官方「開始跌倒」還早的警報**（XGBoost 有 12 次）不算誤報，但可能代表官方標註偏晚，還沒確認。
+- **比官方「開始跌倒」還早的警報**（XGBoost 有 12 次）不算誤報。步驟 10 檢查後，其中 10 次發生在骨架動作開始之後，是官方標註偏晚。
 - **CNN、ViT 還沒做巢狀 LOSO**：每輪要訓練 17 × 17 次神經網路，匯出時先沿用暫定門檻。
 
 | 產出 | 內容 |
@@ -455,7 +455,7 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 |---|---|
 | `landmarks` | MediaPipe `pose_landmarks[0]` 轉成的 (33, 4) 陣列 `[x, y, z, visibility]`。沒偵測到人時傳全部是 NaN 的陣列，**不要跳過這一幀** |
 | `t` | 秒。鏡頭用 `time.monotonic()`；自己錄的影片用 `cap.get(cv2.CAP_PROP_POS_MSEC) / 1000`；**UP-Fall 測試影片要用 `timestamps.csv` 的真實時間**，影片時間和真實時間最多差 2.45 秒 |
-| `frame_size` | 鏡頭的寬和高，用來換算 x 的比例。16:9 的鏡頭如果沿用 640×480，傾角會少算一半 |
+| `frame_size` | 實際送進 MediaPipe 的畫面寬和高，有裁切就填裁切後的大小；用來換算 x 的比例。16:9 的鏡頭如果沿用 640×480，傾角會少算一半 |
 | `prob` | 前兆機率（0–1）。剛開始資料不到 0.5 秒、或窗口內能用的幀少於 80% 時是 NaN |
 | `alarm` | 連續 `n_consec` 個窗口的機率 ≥ `thr` 時為 True。`prob` 是 NaN 時一律 False，連續計數也歸零。`thr`、`n_consec` 讀模型資料夾的 `config.json`，XGBoost 是 0.998、連續 1 個窗口（見步驟 7b） |
 | `det.activity` | 第二個輸出：目前的活動名稱，例如 `'walking'`、`'picking_up'`（見步驟 9）。2 秒窗口的資料還不夠時是 `None`；11 類的機率在 `det.last["activity_probs"]` |
@@ -491,7 +491,7 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 | `urfd.py` | 步驟 10：URFD 跨資料集測試（下載、萃取骨架、評估） |
 | `report_figures.py` | 報告用的圖和表 |
 | `demo.py` | 離線 demo 影片 |
-| `day1_inspect.py` | 早期檢查 Zenodo 版 3D Skeletons 資料格式用，目前的流程沒有用到 |
+| `day1_inspect.py` | 早期檢查 Koffi et al. 的 3D 骨架資料（見[資料與參考](#資料與參考)）格式用，目前的流程沒有用到 |
 | `upfall_download_list.csv` | 要下載的 391 個試次和優先順序 |
 | `upfall_links_all.csv` | UP-Fall 全部檔案的下載連結 |
 
@@ -542,6 +542,15 @@ prob, alarm = det.step(landmarks, t)                                 # 每拿到
 ## 資料與參考
 
 - **UP-Fall Detection Dataset**：Martínez-Villaseñor et al., *UP-Fall Detection Dataset: A Multimodal Approach*, Sensors 2019。https://sites.google.com/up.edu.mx/har-up/
-- **PreFallKD**：Chi et al., *PreFallKD: Pre-Impact Fall Detection via CNN-ViT Knowledge Distillation*, ICASSP 2023。本專案只參考它的方法，沒有複製它的程式碼。
+- **PreFallKD**：Chi et al., *PreFallKD: Pre-Impact Fall Detection via CNN-ViT Knowledge Distillation*, ICASSP 2023。https://arxiv.org/abs/2303.03634
+  - 用 KFall 的穿戴式 IMU 做撞地前偵測：ViT 當老師、輕量 CNN 當學生做知識蒸餾，F1 92.66%、lead time 551.3 ms。
+  - 程式碼在 https://github.com/brianchi0607/PREFALLKD-PRE-IMPACT-FALL-DETECTION-VIA-CNN-VIT-KNOWLEDGE-DISTILLATION ，**沒有授權條款**，所以本專案只參考它的方法，沒有複製它的程式碼。
+- **Improved 3D Skeletons UP-Fall Dataset**：Koffi et al., *An Improved 3D Skeletons UP-Fall Dataset: Enhancing Data Quality for Efficient Impact Fall Detection*, ICMV 2024。https://arxiv.org/abs/2502.19048
+  - 也用 MediaPipe 從 UP-Fall 萃取 33 點骨架，但目標是偵測「撞地」，不是撞地前的預警。
+  - 資料在 Zenodo（CC BY 4.0）：https://zenodo.org/records/12773013 ；程式在 https://github.com/Tresor-Koffi/3D_skeletons-UP-Fall-Dataset 。
+  - 公開的資料只有受試者 1–5。本專案只用 `day1_inspect.py` 看過它的格式；訓練用的骨架是自己從 17 位受試者的原始影像萃取的，這樣訓練和即時系統用的是同一套 MediaPipe 設定。
+- **kd-fall-detection**：*Comparing Teacher Models for Knowledge Distillation-Based Lightweight Fall Detection*，https://github.com/mgsong009/kd-fall-detection （MIT 授權）。
+  - 延伸 PreFallKD：在 KFall 上比較 CNN、LSTM、Transformer 當老師時，對輕量 CNN 學生的影響。用受試者分組的 5-fold 評估。
+  - 本專案沒有做知識蒸餾，也沒有用它的程式碼，只列為相關研究。
 - **MediaPipe Pose Landmarker**：Google，Apache 2.0 授權。
 - **UR Fall Detection Dataset（URFD）**：Kwolek & Kepski, *Human fall detection on embedded platform using depth maps and wireless accelerometer*, Computer Methods and Programs in Biomedicine 117(3), 2014。CC BY-NC-SA 4.0，只用於非商業的學術用途。http://fenix.ur.edu.pl/~mkepski/ds/uf.html
